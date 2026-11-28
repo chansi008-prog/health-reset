@@ -202,30 +202,43 @@ function say(text, on) {
 }
 
 // ── 움직임 센서로 실제 스쿼트 세기 ──
-// 폰을 가슴 앞에 들고 앉았다 일어나면, 가장 앉은 순간(아래로 내려가다 멈추고 다시 올라갈 때)
-// 위쪽으로 큰 가속이 생긴다. 그 순간을 1회로 센다. 너무 잦은 흔들림은 0.8초 간격으로 막는다.
-const TH_UP = 0.7, MIN_GAP = 0.8;
+// 폰을 가슴 앞에 들고 앉았다 일어나면 폰 높이가 크게 내려갔다 올라온다.
+// 위아래 가속을 두 번 더해 '높이 변화'로 바꾸고, 충분히 내려갔다가(DROP) 다시 올라왔을 때(RISE)만 1회로 센다.
+// 그래서 손떨림·톡톡 치기·걷기처럼 짧게 흔들리는 건 세지 않고, '쿵' 하는 반동도 두 번 세지 않는다.
+const DROP = 0.08, RISE = 0.12, MIN_GAP = 1.0, MAX_DIP = 5;
 function makeMotion(onRep) {
-  const M = { events: 0, g: null, v: 0, level: 0, armed: true, last: 0, on: false };
+  const M = { events: 0, g: null, lp: 0, ab: 0, v: 0, x: 0, hi: 0, lo: 0, st: 0, tDown: 0, t: 0, last: -9, level: 0, on: false };
   const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const ex = (dt, tau) => 1 - Math.exp(-dt / tau);
   M.handler = e => {
     const ag = e.accelerationIncludingGravity;
     if (!ag || ag.x == null) return;
     M.events++;
     let dt = e.interval || 1 / 60; if (dt > 1) dt /= 1000; dt = Math.min(0.1, Math.max(0.005, dt));
+    M.t += dt;
     const a = [ag.x, ag.y, ag.z];
     if (!M.g) M.g = a.slice();
-    const kG = 1 - Math.exp(-dt / 0.8);                 // 중력 방향(천천히 따라감)
+    const kG = ex(dt, 0.8);                             // 중력 방향(천천히 따라감)
     for (let i = 0; i < 3; i++) M.g[i] += (a[i] - M.g[i]) * kG;
     const gn = Math.hypot(...M.g) || 9.8, gu = M.g.map(x => x / gn);
     const lin = e.acceleration && e.acceleration.x != null ? [e.acceleration.x, e.acceleration.y, e.acceleration.z] : a.map((x, i) => x - M.g[i]);
-    const vert = dot(lin, gu);                          // + = 위쪽으로 가속
-    M.v += (vert - M.v) * (1 - Math.exp(-dt / 0.08));
-    M.level = Math.max(M.level * 0.94, Math.abs(M.v));
-    if (!M.on) return;
-    const t = performance.now() / 1000;
-    if (M.armed && M.v > TH_UP && t - M.last > MIN_GAP) { M.armed = false; M.last = t; onRep(); }
-    if (!M.armed && M.v < 0.1) M.armed = true;
+    M.lp += (dot(lin, gu) - M.lp) * ex(dt, 0.06);       // 위쪽 가속(+), 손떨림 걸러냄
+    M.ab += (M.lp - M.ab) * ex(dt, 3);                  // 센서 치우침
+    M.v = M.v * Math.exp(-dt / 1.8) + (M.lp - M.ab) * dt;   // 위아래 속도
+    M.x = M.x * Math.exp(-dt / 1.8) + M.v * dt;             // 높이 변화(m, + 위)
+    M.level = Math.max(M.level * 0.94, Math.abs(M.lp));
+    if (!M.on) { M.st = 0; M.hi = M.lo = M.x; return; }
+    if (M.st === 0) {                                   // 내려가기 기다림
+      M.hi = Math.max(M.x, M.hi - (M.hi - M.x) * ex(dt, 1.5));
+      if (M.x < M.hi - DROP) { M.st = 1; M.lo = M.x; M.tDown = M.t; }
+    } else {                                            // 앉은 뒤 다시 올라오기 기다림
+      M.lo = Math.min(M.lo, M.x);
+      if (M.t - M.tDown > MAX_DIP) { M.st = 0; M.hi = M.x; }
+      else if (M.x > M.lo + RISE) {
+        M.st = 0; M.hi = M.x;
+        if (M.t - M.last > MIN_GAP) { M.last = M.t; onRep(); }
+      }
+    }
   };
   M.start = () => addEventListener("devicemotion", M.handler);
   M.stop = () => removeEventListener("devicemotion", M.handler);
